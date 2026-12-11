@@ -1125,6 +1125,59 @@ async def test_memory_capability_uses_typed_layout_path_with_run_cwd() -> None:
 
 
 @pytest.mark.asyncio
+async def test_cancel_memory_generation_releases_runner_owned_session() -> None:
+    from agents.sandbox.session.sandbox_session import SandboxSession
+    from agents.testing import ModelCall, ModelStep
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    interrupted = asyncio.Event()
+
+    # Count deletion at the actual client boundary while using filesystem-backed memory storage.
+    class Client(FilesystemTestSandboxClient):
+        deletes = 0
+
+        async def delete(self, session: SandboxSession) -> SandboxSession:
+            self.deletes += 1
+            return await super().delete(session)
+
+    async def extract(call: ModelCall) -> ModelStep:
+        started.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            interrupted.set()
+            raise
+        return ModelStep(output=[_phase_one_message()])
+
+    client = Client()
+    config = RunConfig(tracing_disabled=True, sandbox=SandboxRunConfig(client=client))
+    phase_one = ScriptedModel([ModelStep.respond(extract)])
+    phase_two = ScriptedModel([[get_final_output_message("consolidated")]])
+    agent = SandboxAgent(
+        name="worker",
+        model=ScriptedModel([[get_final_output_message(text)] for text in ("one", "two")]),
+        capabilities=[_memory_config(phase_one_model=phase_one, phase_two_model=phase_two)],
+    )
+    run = asyncio.create_task(Runner.run(agent, "first", run_config=config))
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        run.cancel()
+        await asyncio.wait_for(interrupted.wait(), 3)
+    finally:
+        release.set()
+        if not started.is_set():
+            run.cancel()
+        await asyncio.gather(run, return_exceptions=True)
+    assert run.cancelled() and client.deletes == 1
+    assert len(phase_one.calls) == 1 and not phase_two.calls
+
+    agent.capabilities = []
+    result = await Runner.run(agent, "second", run_config=config)
+    assert result.final_output == "two" and client.deletes == 2
+
+
+@pytest.mark.asyncio
 async def test_sandbox_memory_writes_rollouts_and_memory_files() -> None:
     client = FilesystemTestSandboxClient()
     session = await client.create(manifest=Manifest())

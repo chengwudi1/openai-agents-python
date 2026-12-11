@@ -591,6 +591,74 @@ async def test_sandbox_session_aclose_redacts_dependency_close_failure() -> None
 
 
 @pytest.mark.asyncio
+async def test_cancel_snapshot_upload_releases_runner_owned_session() -> None:
+    from agents.sandbox import RemoteSnapshot
+    from agents.sandbox.session import Dependencies
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+    interrupted = asyncio.Event()
+
+    class Upload:
+        async def upload(self, snapshot_id: str, data: io.IOBase) -> None:
+            started.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                interrupted.set()
+                raise
+
+    # Use the real stop and remote persistence paths with a controllable upload.
+    class Session(_FakeSession):
+        async def stop(self) -> None:
+            await BaseSandboxSession.stop(self)
+
+        async def _persist_snapshot(self) -> None:
+            snapshot = RemoteSnapshot(id="snapshot", client_dependency_key="upload")
+            await snapshot.persist(
+                io.BytesIO(b"data"), dependencies=Dependencies().bind_value("upload", Upload())
+            )
+
+    client = _FakeClient(Session(Manifest()))
+    agent = SandboxAgent(
+        name="worker",
+        model=ScriptedModel([[get_final_output_message(text)] for text in ("one", "two")]),
+    )
+    run = asyncio.create_task(Runner.run(agent, "first", run_config=_sandbox_run_config(client)))
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        run.cancel()
+        await asyncio.wait_for(interrupted.wait(), 3)
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(run, 3)
+        assert client.delete_calls == client.inner_session.shutdown_calls == 1
+        other = _FakeClient(_FakeSession(Manifest()))
+        result = await Runner.run(agent, "second", run_config=_sandbox_run_config(other))
+        assert result.final_output == "two"
+    finally:
+        release.set()
+        await asyncio.gather(run, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_runner_redacts_cancelled_pre_stop_hook() -> None:
+    sentinel = "synthetic-pre-stop-value"
+    source = asyncio.CancelledError(sentinel)
+    client = _FakeClient(_FakeSession(_external_mount_manifest(sentinel)))
+
+    async def cancel_hook() -> None:
+        raise source
+
+    client.session.register_pre_stop_hook(cancel_hook)
+    agent = SandboxAgent(name="worker", model=ScriptedModel([[get_final_output_message("done")]]))
+    with pytest.raises(asyncio.CancelledError) as exc:
+        await Runner.run(agent, sentinel, run_config=_sandbox_run_config(client))
+
+    _assert_mount_error_redacted(exc.value, source_error=source, sentinel=sentinel)
+    assert client.delete_calls == 1
+
+
+@pytest.mark.asyncio
 async def test_runner_owned_cleanup_redacts_pre_stop_hook_failure() -> None:
     sentinel = "runner-pre-stop-hook-secret"
     source_error = RuntimeError(f"pre-stop hook failed with {sentinel}")
@@ -3120,6 +3188,41 @@ async def test_runner_omits_sandbox_resume_state_when_cleanup_fails() -> None:
     assert result._sandbox_resume_state is None
     assert result._sandbox_session is None
     assert state._sandbox is None
+
+
+@pytest.mark.asyncio
+async def test_runner_cleans_sandbox_when_cancelled_during_memory_enqueue() -> None:
+    writing = asyncio.Event()
+
+    # Pause real rollout storage at the session boundary before any generation work is queued.
+    class WritingSession(_FakeSession):
+        async def mkdir(
+            self, path: Path | str, *, parents: bool = False, user: str | User | None = None
+        ) -> None:
+            writing.set()
+            await asyncio.Event().wait()
+
+    session = WritingSession(Manifest())
+    client = _FakeClient(session)
+    agent = SandboxAgent(
+        name="sandbox",
+        model=ScriptedModel(steps=[[get_final_output_message(text)] for text in ("one", "two")]),
+        capabilities=[Memory(read=None)],
+    )
+    run = asyncio.create_task(Runner.run(agent, "first", run_config=_sandbox_run_config(client)))
+    try:
+        await asyncio.wait_for(writing.wait(), 3)
+    finally:
+        run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run
+    assert session.shutdown_calls == client.delete_calls == 1
+
+    # A new run on the same agent must be able to acquire the released concurrency guard.
+    agent.capabilities = []
+    other = _FakeClient(_FakeSession(Manifest()))
+    result = await Runner.run(agent, "second", run_config=_sandbox_run_config(other))
+    assert result.final_output == "two" and other.delete_calls == 1
 
 
 @pytest.mark.asyncio

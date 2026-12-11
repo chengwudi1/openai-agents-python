@@ -88,6 +88,7 @@ from ..tool import (
     _consume_function_tool_default_failure,
     _invoke_function_tool_with_metadata,
     _is_programmatic_tool_call,
+    _track_managed_tool,
     default_tool_error_function,
     get_function_tool_origin,
     maybe_invoke_function_tool_failure_error_function,
@@ -1719,6 +1720,7 @@ class _FunctionToolBatchExecutor:
                 tool_call=tool_run.tool_call,
             )
         )
+        _track_managed_tool(task)
         self.task_states[task] = task_state
         self.pending_tasks.add(task)
 
@@ -2136,6 +2138,7 @@ class _FunctionToolBatchExecutor:
                 agent_hooks=agent_hooks,
             )
         )
+        _track_managed_tool(invoke_task)
         task_state.invoke_task = invoke_task
         return await self._await_invoke_task(outer_task=outer_task, invoke_task=invoke_task)
 

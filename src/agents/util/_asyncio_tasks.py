@@ -23,6 +23,24 @@ def _consume_future_exception(future: asyncio.Future[Any]) -> None:
         pass
 
 
+async def _wait_for_owner(owner: asyncio.Task[T], stop: Callable[[], None] | None = None) -> T:
+    """On caller cancellation, request a stop once and wait for owned cleanup before propagating."""
+    # asyncio.wait separates cancellation of our caller from cancellation inside the owner.
+    try:
+        await asyncio.wait((owner,))
+    except asyncio.CancelledError:
+        if stop is not None:
+            stop()
+        while not owner.done():
+            try:
+                await asyncio.wait((owner,))
+            except asyncio.CancelledError:
+                continue
+        _consume_future_exception(owner)
+        raise
+    return owner.result()
+
+
 @overload
 async def gather_with_cancel(
     awaitable_1: Awaitable[T1],

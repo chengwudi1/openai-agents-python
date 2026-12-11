@@ -172,7 +172,7 @@ from .run_internal.tool_use_tracker import (
 from .run_state import RunState
 from .sandbox.memory.rollouts import terminal_metadata_for_exception
 from .sandbox.runtime import SandboxRuntime
-from .tool import dispose_resolved_computers
+from .tool import _dispose_computers_after_run
 from .tool_guardrails import ToolInputGuardrailResult, ToolOutputGuardrailResult
 from .tracing import (
     Span,
@@ -2507,8 +2507,8 @@ class AgentRunner:
                         )
                 raise
             finally:
-                await cleanup_models_after_run(tool_use_tracker)
                 try:
+                    await cleanup_models_after_run(tool_use_tracker)
                     try:
                         memory_input = _sandbox_memory_input(
                             memory_input_items_for_persistence=memory_input_items_for_persistence,
@@ -2533,29 +2533,35 @@ class AgentRunner:
                         log_model_and_tool_action_warning(
                             logger, "Failed to enqueue sandbox memory after run", error
                         )
-                    sandbox_resume_state = await sandbox_runtime.cleanup()
-                except Exception as error:
-                    log_tool_action_warning(
-                        logger, "Failed to clean up sandbox resources after run", error
-                    )
-                else:
-                    if completed_result is not None:
-                        completed_result._sandbox_resume_state = sandbox_resume_state
                 finally:
-                    if completed_result is not None:
-                        completed_result._sandbox_session = None
-                try:
-                    await dispose_resolved_computers(run_context=context_wrapper)
-                except Exception as error:
-                    log_tool_action_warning(logger, "Failed to dispose computers after run", error)
-                if current_span is not None:
-                    current_span.finish(reset_current=True)
-                if current_task_span is not None:
-                    attach_usage_to_span(
-                        current_task_span,
-                        task_usage_delta(context_wrapper.usage),
-                    )
-                    current_task_span.finish(reset_current=True)
+                    # Release the session even if cancellation interrupted memory storage.
+                    try:
+                        sandbox_resume_state = await sandbox_runtime.cleanup()
+                    except Exception as error:
+                        log_tool_action_warning(
+                            logger, "Failed to clean up sandbox resources after run", error
+                        )
+                    else:
+                        if completed_result is not None:
+                            completed_result._sandbox_resume_state = sandbox_resume_state
+                    finally:
+                        if completed_result is not None:
+                            completed_result._sandbox_session = None
+                        try:
+                            await _dispose_computers_after_run(run_context=context_wrapper)
+                        except Exception as error:
+                            log_tool_action_warning(
+                                logger, "Failed to dispose computers after run", error
+                            )
+                        finally:
+                            if current_span is not None:
+                                current_span.finish(reset_current=True)
+                            if current_task_span is not None:
+                                attach_usage_to_span(
+                                    current_task_span,
+                                    task_usage_delta(context_wrapper.usage),
+                                )
+                                current_task_span.finish(reset_current=True)
 
     def run_sync(
         self,
