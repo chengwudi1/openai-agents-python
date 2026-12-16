@@ -6,7 +6,6 @@ import asyncio
 import inspect
 import json
 from collections.abc import Awaitable, Callable
-from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from dataclasses import dataclass
 from typing import Any, Generic, Protocol, TypeAlias, TypeVar, cast, overload
 
@@ -29,8 +28,7 @@ from ...items import TResponseInputItem
 from ...result import RunResult
 from ...run import DEFAULT_MAX_TURNS, RunConfig, Runner
 from ...run_state import RunState
-from ...tool import _wait_for_tool_cleanup
-from ...util._asyncio_tasks import _wait_for_owner
+from ...util._asyncio_tasks import _consume_future_exception, _RunCancellation
 from ...util._types import MaybeAwaitable
 from ._publication import A2APublisher, Publication
 
@@ -78,16 +76,6 @@ _F_co = TypeVar("_F_co", bound=Callable[..., Awaitable[RunResult]], covariant=Tr
 
 
 @dataclass(frozen=True)
-class _Managed(Generic[_T]):
-    factory: Callable[[RequestContext], AbstractAsyncContextManager[_T]]
-
-
-def managed(prepare: Callable[[RequestContext], AbstractAsyncContextManager[_T]]) -> _Managed[_T]:
-    """Keep the resource open through output mapping or approval persistence."""
-    return _Managed(prepare)
-
-
-@dataclass(frozen=True)
 class _WithPublisher(Generic[_F_co]):
     run: _F_co
 
@@ -101,7 +89,7 @@ def with_publisher(run: _F) -> _WithPublisher[_F]:
     return _WithPublisher(run)
 
 
-_Prepare: TypeAlias = Callable[[RequestContext], MaybeAwaitable[_T]] | _Managed[_T]
+_Prepare: TypeAlias = Callable[[RequestContext], MaybeAwaitable[_T]]
 _Map: TypeAlias = Callable[[Message], MaybeAwaitable[_I]]
 _R = TypeVar("_R")
 _Run: TypeAlias = (
@@ -150,7 +138,7 @@ def _output(result: RunResult, request: RequestContext) -> list[Artifact]:
 
 # A2AExecutor intentionally does not support Runner.run_streamed() or stream_mapper.
 # A live RunResultStreaming would require the executor to own the producer and drain
-# its events on cancellation before releasing managed resources. Keep Runner.run()
+# its events through cancellation and cleanup. Keep Runner.run()
 # as the execution boundary and use with_publisher() for A2A progress and artifacts.
 class A2AExecutor(AgentExecutor):
     """Expose an Agent as an A2A task using the official DefaultRequestHandler.
@@ -293,7 +281,8 @@ class A2AExecutor(AgentExecutor):
 
         Input defaults to text. A custom mapper may also produce input items. With approvals
         enabled, accept a RunState instead on resume. Return an awaitable resolving to a RunResult.
-        Only managed() resources are entered.
+        The application owns the value returned by prepare. Pass a pool or factory
+        so each tool can acquire and release the resources it uses.
         """
         executor = cls.__new__(cls)
         executor._configure(run, prepare, input_mapper, output_mapper, approvals)
@@ -345,17 +334,9 @@ class A2AExecutor(AgentExecutor):
 
         updater = TaskUpdater(event_queue, message.task_id, message.context_id)
         publication = Publication(updater, current)
-        closing = False
-        stopping = False
-
-        def stop() -> None:
-            nonlocal stopping
-            stopping = True
-            if not closing:
-                owner.cancel()
+        cancellation = _RunCancellation()
 
         async def work() -> None:
-            nonlocal closing
             run_input: _Input | _State | None = None
             if invalid:
                 await publication.invalid_request(
@@ -371,25 +352,30 @@ class A2AExecutor(AgentExecutor):
                         "Request text/plain or application/json.", paused=current is not None
                     )
                     return
-                async with AsyncExitStack() as resources:
-                    try:
-                        events = await self._run_prepared(
-                            context, publication, run_input, resources
-                        )
-                    finally:
-                        # Enter and exit in this same task, including task-affine cancel scopes.
-                        closing = True
-                if not stopping:
+                events = await self._run_prepared(context, publication, run_input)
+                if not cancellation.requested:
                     await publication.finish(events)
             except (Exception, asyncio.CancelledError):
                 # A callback can lose a child task while the request itself is still live.
-                if not stopping:
+                if not cancellation.requested:
                     await publication.fail()
 
         self._active[updater.task_id] = publication
         try:
-            owner = asyncio.create_task(work())
-            await _wait_for_owner(owner, stop)
+            owner = asyncio.create_task(cancellation.run(work))
+            try:
+                await asyncio.wait((owner,))
+            except asyncio.CancelledError:
+                cancellation.cancel(owner)
+                # Handler shutdown may request cancellation again during Runner cleanup.
+                while not owner.done():
+                    try:
+                        await asyncio.wait((owner,))
+                    except asyncio.CancelledError:
+                        continue
+                _consume_future_exception(owner)
+                raise
+            owner.result()
         finally:
             self._active.pop(updater.task_id, None)
 
@@ -398,14 +384,10 @@ class A2AExecutor(AgentExecutor):
         context: RequestContext,
         publication: Publication,
         run_input: _Input | _State | None,
-        resources: AsyncExitStack,
     ) -> list[TaskArtifactUpdateEvent] | None:
         args: list[Any] = []
         try:
-            if isinstance(self._prepare, _Managed):
-                args.append(await resources.enter_async_context(self._prepare.factory(context)))
-                await resources.enter_async_context(_wait_for_tool_cleanup())
-            elif self._prepare is not None:
+            if self._prepare is not None:
                 args.append(await _resolve(self._prepare(context)))
         except (Exception, asyncio.CancelledError):
             if context.current_task is None:

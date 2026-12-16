@@ -55,7 +55,7 @@ from agents import (
     TResponseInputItem,
 )
 from agents.decorators import tool
-from agents.extensions.a2a import A2AExecutor, A2APublisher, managed, with_publisher
+from agents.extensions.a2a import A2AExecutor, A2APublisher, with_publisher
 from agents.testing import ScriptedModel, assistant_message, function_call
 
 URL = "https://inventory.example/rpc"
@@ -678,50 +678,6 @@ async def test_canceled_instructions_skip_output() -> None:
 
 
 @pytest.mark.asyncio
-async def test_cancel_during_managed_exit_finishes_in_owner() -> None:
-    exiting = asyncio.Event()
-    release = asyncio.Event()
-    finished = asyncio.Event()
-    calls: list[str] = []
-
-    @asynccontextmanager
-    async def prepare(request: RequestContext) -> AsyncIterator[None]:
-        owner = asyncio.current_task()
-        try:
-            yield None
-        finally:
-            calls.append("exit")
-            exiting.set()
-            try:
-                await release.wait()
-                assert asyncio.current_task() is owner
-                calls.append("closed")
-            finally:
-                finished.set()
-
-    agent = Agent(name="worker", model=ScriptedModel([[assistant_message("done")]]))
-
-    async def run(input: str, prepared: None) -> RunResult:
-        return await Runner.run(agent, input, run_config=CONFIG)
-
-    executor = A2AExecutor.from_runner(run, prepare=managed(prepare))
-    async with service(executor) as (client, _):
-        task = await send(client, "go", return_immediately=True)
-        try:
-            await asyncio.wait_for(exiting.wait(), 3)
-            canceled = await asyncio.wait_for(
-                client.cancel_task(CancelTaskRequest(id=task.id), context=rpc_context()), 3
-            )
-            assert canceled.status.state == TaskState.TASK_STATE_CANCELED
-        finally:
-            release.set()
-        await asyncio.wait_for(finished.wait(), 3)
-        assert calls == ["exit", "closed"]
-        stored = await client.get_task(GetTaskRequest(id=task.id), context=rpc_context())
-        assert stored.status.state == TaskState.TASK_STATE_CANCELED and not stored.artifacts
-
-
-@pytest.mark.asyncio
 async def test_tool_local_cancellation_settles_as_failed() -> None:
     @tool(failure_error_function=None)
     async def reserve() -> str:
@@ -837,7 +793,7 @@ async def test_unsupported_output_mode_preserves_approval_and_streamed_artifacts
 
 
 @pytest.mark.asyncio
-async def test_managed_publisher_and_structured_input() -> None:
+async def test_prepared_publisher_and_structured_input() -> None:
     log: list[str] = []
     model = ScriptedModel([[assistant_message("private")]])
     agent = Agent(name="worker", model=model)
@@ -846,13 +802,9 @@ async def test_managed_publisher_and_structured_input() -> None:
         log.append("input")
         return [{"role": "user", "content": message.parts[0].text.upper()}]
 
-    @asynccontextmanager
-    async def prepare(request: RequestContext) -> AsyncIterator[str]:
-        log.append("enter")
-        try:
-            yield "ready"
-        finally:
-            log.append("exit")
+    async def prepare(request: RequestContext) -> str:
+        log.append("prepare")
+        return "ready"
 
     async def run(input: list[TResponseInputItem], value: str, publish: A2APublisher) -> RunResult:
         log.append(value)
@@ -869,7 +821,7 @@ async def test_managed_publisher_and_structured_input() -> None:
 
     executor = A2AExecutor.from_runner(
         with_publisher(run),
-        prepare=managed(prepare),
+        prepare=prepare,
         input_mapper=items,
         output_mapper=output,
     )
@@ -881,7 +833,7 @@ async def test_managed_publisher_and_structured_input() -> None:
                 ServerCallContext(),
             )
         ]
-        assert log == ["input", "enter", "ready", "progress", "preview", "output", "exit"]
+        assert log == ["input", "prepare", "ready", "progress", "preview", "output"]
         assert model.last_call and model.last_call.input[0]["content"] == "GO"
         assert isinstance(events[0], Task)
         assert isinstance(events[-1], TaskStatusUpdateEvent)
@@ -899,23 +851,9 @@ async def test_managed_publisher_and_structured_input() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("failure", ["duplicate", "empty", "cleanup", "mapper"])
+@pytest.mark.parametrize("failure", ["duplicate", "empty", "mapper"])
 async def test_failed_final_batch_is_not_published(failure: str) -> None:
-    closed = False
     agent = Agent(name="reports", model=ScriptedModel([[assistant_message("done")]]))
-
-    @asynccontextmanager
-    async def prepare(request: RequestContext) -> AsyncIterator[None]:
-        nonlocal closed
-        try:
-            yield None
-        finally:
-            closed = True
-            if failure == "cleanup":
-                raise RuntimeError("private details")
-
-    async def run(input: str, value: None) -> RunResult:
-        return await Runner.run(agent, input, run_config=CONFIG)
 
     def output(result: RunResult, request: RequestContext) -> list[Artifact]:
         artifact = new_text_artifact("Result", "done")
@@ -925,10 +863,10 @@ async def test_failed_final_batch_is_not_published(failure: str) -> None:
             raise RuntimeError("private details")
         return [artifact, artifact] if failure == "duplicate" else [artifact]
 
-    executor = A2AExecutor.from_runner(run, prepare=managed(prepare), output_mapper=output)
+    executor = A2AExecutor(agent, run_config=CONFIG, output_mapper=output)
     async with service(executor) as (client, _):
         task = await send(client, "report")
-        assert closed and task.status.state == TaskState.TASK_STATE_FAILED
+        assert task.status.state == TaskState.TASK_STATE_FAILED
         assert not task.artifacts and "private details" not in str(task)
 
 
@@ -1112,7 +1050,7 @@ async def test_approval_rebinds_publisher_and_retains_artifacts(duplicate: bool)
 
 
 @pytest.mark.asyncio
-async def test_unmanaged_prepare_does_not_enter_a_shared_resource() -> None:
+async def test_prepare_passes_through_an_application_owned_resource() -> None:
     @asynccontextmanager
     async def resource() -> AsyncIterator[str]:
         raise AssertionError("The application owns this resource")
@@ -1131,7 +1069,7 @@ async def test_unmanaged_prepare_does_not_enter_a_shared_resource() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cancel_during", ["model", "sandbox-model", "sandbox-cleanup"])
-async def test_managed_resource_outlives_runner_on_cancel(cancel_during: str) -> None:
+async def test_cancel_and_shutdown_wait_for_runner_cleanup(cancel_during: str) -> None:
     from agents.sandbox import Manifest, SandboxAgent, SandboxRunConfig
     from agents.sandbox.session.sandbox_client import BaseSandboxClient
     from agents.sandbox.session.sandbox_session import SandboxSession
@@ -1141,7 +1079,6 @@ async def test_managed_resource_outlives_runner_on_cancel(cancel_during: str) ->
     entered = asyncio.Event()
     stopping = asyncio.Event()
     release = asyncio.Event()
-    closed = asyncio.Event()
     order: list[str] = []
     executions: list[asyncio.Task[Any]] = []
 
@@ -1183,14 +1120,6 @@ async def test_managed_resource_outlives_runner_on_cancel(cancel_during: str) ->
             order.append("producer")
         raise AssertionError("Expected cancellation")
 
-    @asynccontextmanager
-    async def prepare(request: RequestContext) -> AsyncIterator[None]:
-        try:
-            yield None
-        finally:
-            order.append("resource")
-            closed.set()
-
     model = ScriptedModel([ModelStep.respond(respond)])
     agent: Agent[None] = (
         SandboxAgent(name="worker", model=model) if sandbox else Agent(name="worker", model=model)
@@ -1201,7 +1130,7 @@ async def test_managed_resource_outlives_runner_on_cancel(cancel_during: str) ->
         else CONFIG
     )
 
-    # Observe cancellation on the task the handler actually cancels, outside the managed scope.
+    # Observe cancellation on the task the handler actually cancels.
     class ObservedExecutor(A2AExecutor):
         async def execute(self, context: RequestContext, event_queue: EventQueue) -> None:
             execution = asyncio.current_task()
@@ -1209,10 +1138,7 @@ async def test_managed_resource_outlives_runner_on_cancel(cancel_during: str) ->
             executions.append(execution)
             await super().execute(context, event_queue)
 
-    async def run(input: str, prepared: None) -> RunResult:
-        return await Runner.run(agent, input, run_config=config)
-
-    executor = ObservedExecutor.from_runner(run, prepare=managed(prepare))
+    executor = ObservedExecutor(agent, run_config=config)
     async with service(executor) as (client, handler):
         task = await send(client, "wait", return_immediately=True)
         try:
@@ -1241,69 +1167,7 @@ async def test_managed_resource_outlives_runner_on_cancel(cancel_during: str) ->
         finally:
             release.set()
         await asyncio.wait_for(shutdown, 3)
-        await asyncio.wait_for(closed.wait(), 3)
-        assert order == (
-            ["producer", "sandbox", "resource"] if sandbox else ["producer", "resource"]
-        )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("timed_out", [False, True])
-async def test_managed_resource_outlives_tool_rollback(timed_out: bool) -> None:
-    entered = asyncio.Event()
-    rolling_back = asyncio.Event()
-    release = asyncio.Event()
-    closed = asyncio.Event()
-    order: list[str] = []
-
-    @asynccontextmanager
-    async def connection(request: RequestContext) -> AsyncIterator[list[str]]:
-        try:
-            yield order
-        finally:
-            order.append("closed")
-            closed.set()
-
-    @tool(timeout=0.02 if timed_out else None)
-    async def change(ctx: RunContextWrapper[list[str]]) -> str:
-        entered.set()
-        try:
-            await asyncio.Event().wait()
-        finally:
-            rolling_back.set()
-            await release.wait()
-            ctx.context.append("rollback")
-        raise AssertionError("Expected cancellation")
-
-    agent = Agent[list[str]](
-        name="worker",
-        model=ScriptedModel([[function_call("change", {}, call_id="change")]]),
-        tools=[change],
-    )
-
-    async def run(input: str, log: list[str]) -> RunResult:
-        return await Runner.run(agent, input, context=log, run_config=CONFIG)
-
-    executor = A2AExecutor.from_runner(run, prepare=managed(connection))
-    async with service(executor) as (client, _):
-        task = await send(client, "change", return_immediately=True)
-        try:
-            await asyncio.wait_for(entered.wait(), 3)
-            if timed_out:
-                # Let timeout initiate rollback before the request is cancelled.
-                await asyncio.wait_for(rolling_back.wait(), 3)
-            canceled = await client.cancel_task(
-                CancelTaskRequest(id=task.id), context=rpc_context()
-            )
-            await asyncio.wait_for(rolling_back.wait(), 3)
-            assert canceled.status.state == TaskState.TASK_STATE_CANCELED
-            # Give cancellation a chance to finish while the connection is still in use.
-            with pytest.raises(asyncio.TimeoutError):
-                await asyncio.wait_for(closed.wait(), 0.1)
-        finally:
-            release.set()
-        await asyncio.wait_for(closed.wait(), 3)
-        assert order == ["rollback", "closed"]
+        assert order == (["producer", "sandbox"] if sandbox else ["producer"])
 
 
 @pytest.mark.asyncio
@@ -1344,62 +1208,3 @@ async def test_cancel_during_computer_disposal() -> None:
             release.set()
         await asyncio.wait_for(handler.aclose(), 3)
         assert sorted(finished) == ["one", "two"]
-
-
-@pytest.mark.asyncio
-async def test_managed_resource_outlives_sync_tool_worker() -> None:
-    import threading
-
-    loop = asyncio.get_running_loop()
-    running = asyncio.Event()
-    returned = asyncio.Event()
-    release = threading.Event()
-    closed = asyncio.Event()
-    order: list[str] = []
-
-    @asynccontextmanager
-    async def connection(request: RequestContext) -> AsyncIterator[list[str]]:
-        try:
-            yield order
-        finally:
-            order.append("closed")
-            closed.set()
-
-    @tool
-    def update(ctx: RunContextWrapper[list[str]]) -> str:
-        loop.call_soon_threadsafe(running.set)
-        if not release.wait(5):
-            raise TimeoutError("Worker was not released")
-        ctx.context.append("finished")
-        return "done"
-
-    agent = Agent[list[str]](
-        name="worker",
-        model=ScriptedModel([[function_call("update", {}, call_id="update")]]),
-        tools=[update],
-    )
-
-    async def run(input: str, log: list[str]) -> RunResult:
-        try:
-            return await Runner.run(agent, input, context=log, run_config=CONFIG)
-        finally:
-            returned.set()
-
-    executor = A2AExecutor.from_runner(run, prepare=managed(connection))
-    async with service(executor) as (client, _):
-        task = await send(client, "update", return_immediately=True)
-        try:
-            await asyncio.wait_for(running.wait(), 3)
-            canceled = await client.cancel_task(
-                CancelTaskRequest(id=task.id), context=rpc_context()
-            )
-            assert canceled.status.state == TaskState.TASK_STATE_CANCELED
-            await asyncio.wait_for(returned.wait(), 3)
-            # The runner can return before its cancelled asyncio wrappers have settled.
-            # Keep the worker blocked while checking for premature resource release.
-            with pytest.raises(asyncio.TimeoutError):
-                await asyncio.wait_for(closed.wait(), 0.1)
-        finally:
-            release.set()
-        await asyncio.wait_for(closed.wait(), 3)
-        assert order == ["finished", "closed"]

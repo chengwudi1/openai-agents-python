@@ -3172,6 +3172,29 @@ async def test_runner_streamed_ignores_sandbox_cleanup_failures_after_success() 
 
 
 @pytest.mark.asyncio
+async def test_runner_preserves_sandbox_state_with_task_affine_provider() -> None:
+    import anyio
+
+    # This provider uses a real task group whose cancel scope must exit on its opening task.
+    class Session(_FakeSession):
+        async def start(self) -> None:
+            await super().start()
+            self.group = anyio.create_task_group()
+            await self.group.__aenter__()
+
+        async def shutdown(self) -> None:
+            await self.group.__aexit__(None, None, None)
+            await super().shutdown()
+
+    client = _FakeClient(Session(Manifest()))
+    agent = SandboxAgent(name="worker", model=ScriptedModel([[get_final_output_message("done")]]))
+    result = await Runner.run(agent, "hello", run_config=_sandbox_run_config(client))
+    assert result.final_output == "done"
+    assert client.inner_session.shutdown_calls == client.delete_calls == 1
+    assert result.to_state()._sandbox is not None
+
+
+@pytest.mark.asyncio
 async def test_runner_omits_sandbox_resume_state_when_cleanup_fails() -> None:
     session = _FailingStopSession(Manifest())
     client = _FakeClient(session)

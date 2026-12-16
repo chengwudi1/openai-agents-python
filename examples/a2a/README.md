@@ -18,7 +18,7 @@ The result is `Seven blue mugs available.` To try another example, replace `basi
 | [output_modes](output_modes.py) | Let the caller select a format | The same stock count arrives in a text part or a data part. |
 | [streaming](streaming.py) | Report progress through run hooks | A status message and a receipt precede the final answer. |
 | [publish_from_tool](publish_from_tool.py) | Report progress inside a tool | The tool publishes two completed reports. Its internal return value stays private. |
-| [managed_session](managed_session.py) | Keep a session open for one execution | Two items are saved before closing the session and publishing the result. |
+| [tool_resources](tool_resources.py) | Share an application-owned connection factory | The tool closes its own database connection before returning. |
 | [conversation](conversation.py) | Reuse an application-owned session | A new task sees the previous turn. |
 | [demo](demo.py) | Resume a protected tool | A replacement executor waits for a local decision. Try `--reject` too. |
 | [approval_stream](approval_stream.py) | Publish from an approved tool | The resumed tool uses the new execution's publisher. |
@@ -60,7 +60,7 @@ uv run --extra a2a python -m examples.a2a.conversation
 uv run --extra a2a python -m examples.a2a.cancel
 ```
 
-The example starts a slow recount with `on_message_send_stream`. When the handler reports `TASK_STATE_WORKING`, the example requests cancellation by task ID. Look for `TASK_STATE_CANCELED` with the same ID on the original stream. Cancellation cannot undo earlier tool effects. A client can observe `CANCELED` while the service is still releasing resources. With `prepare=managed(...)`, the executor waits for SDK function tools to finish cancellation cleanup before it closes the resource. A synchronous tool that has already started on a worker thread must return before the resource can close. Give blocking calls and cleanup operations such as database rollbacks their own timeout. The application owns any background tasks that its tools start independently.
+The example starts a slow recount with `on_message_send_stream`. When the handler reports `TASK_STATE_WORKING`, the example requests cancellation by task ID. Look for `TASK_STATE_CANCELED` with the same ID on the original stream. Cancellation cannot undo earlier tool effects. A client can observe `CANCELED` while the service is still releasing resources. A canceled run can return while a tool callback is rolling back or a synchronous tool is still running in a worker thread. Keep shared services available until their users finish. Give blocking operations their own deadlines.
 
 ## Resume a reservation after replacing the executor
 
@@ -122,7 +122,13 @@ The first example uses `on_tool_start` and `on_tool_end` to send a progress mess
 
 ### Preparation and cleanup
 
-`prepare(request)` receives the official `RequestContext` after the executor checks the requested output formats. A normal function or coroutine returns a value owned by the application. Even a returned context manager is passed through as a value. Use `prepare=managed(open_resources)` to have the executor enter the async context manager returned by `open_resources(request)` and exit it after the run and output mapping or checkpoint save.
+`prepare(request)` receives the official `RequestContext` after the executor checks the requested output formats. A normal function or coroutine returns a value owned by the application. The executor passes that value to the runner without entering or closing it, even when it is a context manager.
+
+For example, [tool_resources.py](tool_resources.py) passes a connection factory through the run context. The synchronous tool opens and closes its connection on the worker thread. For a shared pool, acquire a connection inside the tool or callback that needs it and release it there after any rollback. A connection scoped to `await Runner.run(...)` can close too early on cancellation. The same rule applies when a deadline expires.
+
+```sh
+uv run --extra a2a python -m examples.a2a.tool_resources
+```
 
 Preparation runs before claiming a pending approval. If preparation fails, a paused task stays in `INPUT_REQUIRED` and a new task fails. Once a decision has been claimed, check for side effects before retrying. On resume the runner receives a `RunState` in place of new input. Pass the current application context to the Runner to rebind request-scoped dependencies. Keep live objects such as publishers and connections out of checkpoints. See [approval_stream.py](approval_stream.py) for an explicit context serializer.
 

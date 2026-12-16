@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, TypeVar, cast, overload
 
 T = TypeVar("T")
@@ -15,30 +17,62 @@ TProducer = TypeVar("TProducer")
 TConsumer = TypeVar("TConsumer")
 
 
+class _RunCancellation:
+    """Let a caller request cancellation without interrupting task-affine cleanup."""
+
+    def __init__(self) -> None:
+        self.requested = False
+        self._owner: asyncio.Task[Any] | None = None
+        self._deferring = False
+
+    async def run(self, work: Callable[[], Awaitable[T]]) -> T:
+        self._owner = asyncio.current_task()
+        token = _run_cancellation.set(self)
+        try:
+            return await work()
+        finally:
+            _run_cancellation.reset(token)
+            self._owner = None
+
+    def cancel(self, task: asyncio.Task[Any]) -> None:
+        self.requested = True
+        if not self._deferring:
+            task.cancel()
+
+
+_run_cancellation: ContextVar[_RunCancellation | None] = ContextVar(
+    "_run_cancellation", default=None
+)
+
+
+@contextmanager
+def _defer_cancellation() -> Iterator[None]:
+    """Defer only cooperative requests. Direct cancellation and deadlines are unchanged."""
+    scope = _run_cancellation.get()
+    # Child tasks inherit context variables but do not own this execution.
+    if (
+        scope is None
+        or scope._owner is not asyncio.current_task()
+        or scope._deferring
+        or scope.requested
+    ):
+        yield
+        return
+    scope._deferring = True
+    try:
+        yield
+    finally:
+        scope._deferring = False
+    if scope.requested:
+        raise asyncio.CancelledError
+
+
 def _consume_future_exception(future: asyncio.Future[Any]) -> None:
     """Retrieve a completed future's exception without changing its result semantics."""
     try:
         future.exception()
     except asyncio.CancelledError:
         pass
-
-
-async def _wait_for_owner(owner: asyncio.Task[T], stop: Callable[[], None] | None = None) -> T:
-    """On caller cancellation, request a stop once and wait for owned cleanup before propagating."""
-    # asyncio.wait separates cancellation of our caller from cancellation inside the owner.
-    try:
-        await asyncio.wait((owner,))
-    except asyncio.CancelledError:
-        if stop is not None:
-            stop()
-        while not owner.done():
-            try:
-                await asyncio.wait((owner,))
-            except asyncio.CancelledError:
-                continue
-        _consume_future_exception(owner)
-        raise
-    return owner.result()
 
 
 @overload

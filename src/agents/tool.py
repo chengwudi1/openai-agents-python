@@ -10,9 +10,7 @@ import json
 import math
 import typing
 import weakref
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from concurrent.futures import Future
-from contextvars import ContextVar
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 from types import FunctionType, UnionType
@@ -99,7 +97,6 @@ from .tool_context import ToolContext
 from .tool_guardrails import ToolInputGuardrail, ToolOutputGuardrail
 from .tracing import SpanError
 from .util import _error_tracing
-from .util._asyncio_tasks import _consume_future_exception, _wait_for_owner
 from .util._tool_errors import get_trace_tool_error
 from .util._types import MaybeAwaitable
 
@@ -1037,15 +1034,6 @@ async def resolve_computer(
     _track_resolved_computer(tool=tool, run_context=run_context, resolved=resolved)
     tool.computer = computer
     return computer
-
-
-async def _dispose_computers_after_run(*, run_context: RunContextWrapper[Any]) -> None:
-    """Drain non-streaming runner disposal before propagating caller cancellation."""
-    if run_context in _computers_by_run_context:
-        # Once disposal removes the cache entries, no later cleanup can retry the batch.
-        await _wait_for_owner(
-            asyncio.create_task(dispose_resolved_computers(run_context=run_context))
-        )
 
 
 async def dispose_resolved_computers(*, run_context: RunContextWrapper[Any]) -> None:
@@ -2299,78 +2287,6 @@ def _get_function_tool_invoke_context(
     return context
 
 
-_managed_tool_tasks: ContextVar[set[asyncio.Future[Any]] | None] = ContextVar(
-    "_managed_tool_tasks", default=None
-)
-
-
-def _track_managed_tool(task: asyncio.Future[Any]) -> None:
-    """Register SDK work at dispatch, before its waiter can be cancelled."""
-    pending = _managed_tool_tasks.get()
-    if pending is not None:
-        pending.add(task)
-        task.add_done_callback(pending.discard)
-
-
-@contextlib.asynccontextmanager
-async def _wait_for_tool_cleanup() -> AsyncIterator[None]:
-    """Keep a borrowed resource alive until detached function tools finish using it."""
-    pending: set[asyncio.Future[Any]] = set()
-    token = _managed_tool_tasks.set(pending)
-    try:
-        yield
-    finally:
-        _managed_tool_tasks.reset(token)
-        while pending:
-            # A finishing tool can itself run tools that need cleanup.
-            done, _ = await asyncio.wait(pending)
-            pending.difference_update(done)
-
-
-async def _await_managed_tool(task: asyncio.Future[Any], timeout: float) -> Any:
-    """Request cancellation once, even if the caller stops during timeout cleanup."""
-    _track_managed_tool(task)
-    # The invocation can lose its waiter while the managed scope still owns the task.
-    task.add_done_callback(_consume_future_exception)
-    try:
-        done, _ = await asyncio.wait((task,), timeout=timeout)
-    except asyncio.CancelledError:
-        task.cancel()
-        raise
-    if not done:
-        task.cancel()
-        # A second cancellation must not interrupt the tool's finally block.
-        await asyncio.wait((task,))
-        if task.cancelled():
-            raise asyncio.TimeoutError
-    return task.result()
-
-
-async def _invoke_sync_tool(func: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
-    pending = _managed_tool_tasks.get()
-    if pending is None:
-        return await asyncio.to_thread(func, *args, **kwargs)
-
-    # Cancelling the asyncio waiter cannot interrupt a running thread. Arbitrate
-    # cancellation against worker startup before letting the worker use the resource.
-    finished: Future[None] = Future()
-
-    def invoke() -> Any:
-        if not finished.set_running_or_notify_cancel():
-            return None
-        try:
-            return func(*args, **kwargs)
-        finally:
-            finished.set_result(None)
-
-    try:
-        return await asyncio.to_thread(invoke)
-    except asyncio.CancelledError:
-        if not finished.cancel():
-            pending.add(asyncio.wrap_future(finished))
-        raise
-
-
 async def invoke_function_tool(
     *,
     function_tool: FunctionTool,
@@ -2415,10 +2331,7 @@ async def _invoke_function_tool_with_metadata(
         function_tool.on_invoke_tool(cast(Any, invoke_context), arguments)
     )
     try:
-        if _managed_tool_tasks.get() is None:
-            output = await asyncio.wait_for(tool_task, timeout=timeout_seconds)
-        else:
-            output = await _await_managed_tool(tool_task, timeout_seconds)
+        output = await asyncio.wait_for(tool_task, timeout=timeout_seconds)
         return _FunctionToolInvocationResult(
             output,
             is_sdk_generated_error=_consume_function_tool_default_failure(context),
@@ -2958,9 +2871,9 @@ def function_tool(
                     result = await the_func(*args, **kwargs_dict)
             else:
                 if schema.takes_context:
-                    result = await _invoke_sync_tool(the_func, ctx, *args, **kwargs_dict)
+                    result = await asyncio.to_thread(the_func, ctx, *args, **kwargs_dict)
                 else:
-                    result = await _invoke_sync_tool(the_func, *args, **kwargs_dict)
+                    result = await asyncio.to_thread(the_func, *args, **kwargs_dict)
 
             try:
                 result = _validate_function_tool_output(

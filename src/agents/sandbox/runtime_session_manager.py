@@ -18,7 +18,7 @@ from ..run_config import SandboxArchiveLimits, SandboxConcurrencyLimits, Sandbox
 from ..run_context import TContext
 from ..run_state import RunState
 from ..tracing import custom_span, get_current_trace
-from ..util._asyncio_tasks import _wait_for_owner
+from ..util._asyncio_tasks import _defer_cancellation
 from ._mount_security import (
     _manifest_has_configured_mount_authority,
     _replace_protected_mount_error,
@@ -87,28 +87,6 @@ class _SandboxSessionResources:
 
             cleanup_error: BaseException | None = None
 
-            async def teardown() -> None:
-                # Keep the original error in the caller for redaction on Python 3.10.
-                nonlocal cleanup_error
-                try:
-                    await self._session.shutdown()
-                except (Exception, asyncio.CancelledError) as exc:
-                    if cleanup_error is None:
-                        cleanup_error = exc
-                finally:
-                    try:
-                        if self._client is not None and isinstance(self._session, SandboxSession):
-                            await self._client.delete(self._session)
-                    except (Exception, asyncio.CancelledError) as exc:
-                        if cleanup_error is None:
-                            cleanup_error = exc
-                    finally:
-                        try:
-                            await self._session._aclose_dependencies()
-                        except (Exception, asyncio.CancelledError) as exc:
-                            if cleanup_error is None:
-                                cleanup_error = exc
-
             try:
                 # Model calls in hooks and snapshot uploads in stop() are interruptible.
                 await self._session.run_pre_stop_hooks()
@@ -117,7 +95,29 @@ class _SandboxSessionResources:
             except (Exception, asyncio.CancelledError) as exc:
                 cleanup_error = exc
             finally:
-                await _wait_for_owner(asyncio.create_task(teardown()))
+                # Providers may enter an AnyIO cancel scope at startup. Shutdown must
+                # leave that scope on the same task, even during remote cancellation.
+                with _defer_cancellation():
+                    try:
+                        await self._session.shutdown()
+                    except (Exception, asyncio.CancelledError) as exc:
+                        if cleanup_error is None:
+                            cleanup_error = exc
+                    finally:
+                        try:
+                            if self._client is not None and isinstance(
+                                self._session, SandboxSession
+                            ):
+                                await self._client.delete(self._session)
+                        except (Exception, asyncio.CancelledError) as exc:
+                            if cleanup_error is None:
+                                cleanup_error = exc
+                        finally:
+                            try:
+                                await self._session._aclose_dependencies()
+                            except (Exception, asyncio.CancelledError) as exc:
+                                if cleanup_error is None:
+                                    cleanup_error = exc
             if cleanup_error is not None:
                 raise cleanup_error
 

@@ -172,7 +172,7 @@ from .run_internal.tool_use_tracker import (
 from .run_state import RunState
 from .sandbox.memory.rollouts import terminal_metadata_for_exception
 from .sandbox.runtime import SandboxRuntime
-from .tool import _dispose_computers_after_run
+from .tool import dispose_resolved_computers
 from .tool_guardrails import ToolInputGuardrailResult, ToolOutputGuardrailResult
 from .tracing import (
     Span,
@@ -187,7 +187,7 @@ from .tracing.config import include_task_and_turn_spans
 from .tracing.context import TraceCtxManager, create_trace_for_run
 from .tracing.span_data import AgentSpanData, TaskSpanData
 from .util import _error_tracing
-from .util._asyncio_tasks import _consume_future_exception
+from .util._asyncio_tasks import _consume_future_exception, _defer_cancellation
 
 DEFAULT_AGENT_RUNNER: AgentRunner = None  # type: ignore
 # the value is set at the end of the module
@@ -2548,7 +2548,8 @@ class AgentRunner:
                         if completed_result is not None:
                             completed_result._sandbox_session = None
                         try:
-                            await _dispose_computers_after_run(run_context=context_wrapper)
+                            with _defer_cancellation():
+                                await dispose_resolved_computers(run_context=context_wrapper)
                         except Exception as error:
                             log_tool_action_warning(
                                 logger, "Failed to dispose computers after run", error
