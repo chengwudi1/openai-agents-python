@@ -6474,3 +6474,224 @@ async def test_mcp_diagnostic_redaction_preserves_requests(
         assert diagnostic_tools == expected_diagnostic
     for label in ("synthetic-mcp-authorization", "synthetic-mcp-header", "synthetic-custom-header"):
         assert label not in "\n".join(messages)
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "expected_error"),
+    [
+        ("disconnect_after_completed", None),
+        ("timeout_after_completed", None),
+        ("normal_done", None),
+        ("disconnect_before_completed", APIConnectionError),
+    ],
+)
+async def test_stream_response_preserves_completed_output_on_post_completed_transport_error(
+    mode: str,
+    expected_error: type[Exception] | None,
+) -> None:
+    """A transport read error after `response.completed` must not lose output/usage,
+    while normal trailing `[DONE]` chunks remain drained for connection reuse.
+    """
+    drained_done = False
+    usage = ResponseUsage(
+        input_tokens=5,
+        input_tokens_details={"cached_tokens": 0, "cache_write_tokens": 0},  # type: ignore[arg-type]
+        output_tokens=2,
+        output_tokens_details={"reasoning_tokens": 0},  # type: ignore[arg-type]
+        total_tokens=7,
+    )
+    completed_response = get_response_obj(
+        [
+            {
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": "Hello", "annotations": []}],
+            }
+        ],
+        response_id="resp_post_complete",
+        usage=usage,
+    )
+    completed_event = ResponseCompletedEvent(
+        type="response.completed",
+        response=completed_response,
+        sequence_number=0,
+    )
+    completed_sse = (
+        f"event: response.completed\ndata: {json.dumps(completed_event.model_dump())}\n\n"
+    ).encode()
+
+    class SimulatedPostCompletionStream(httpx2.AsyncByteStream):
+        async def __aiter__(self):
+            nonlocal drained_done
+            if mode == "disconnect_before_completed":
+                raise httpx2.RemoteProtocolError("peer closed before completion")
+            yield completed_sse
+            if mode == "disconnect_after_completed":
+                raise httpx2.RemoteProtocolError(
+                    "peer closed connection without sending complete message body"
+                )
+            if mode == "timeout_after_completed":
+                raise httpx2.ReadTimeout("timed out after completion")
+            if mode == "normal_done":
+                yield b"data: [DONE]\n\n"
+                drained_done = True
+
+        async def aclose(self) -> None:
+            return None
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            stream=SimulatedPostCompletionStream(),
+            request=request,
+        )
+
+    async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as http_client:
+        client = AsyncOpenAI(
+            api_key="test-key",
+            max_retries=0,
+            http_client=http_client,
+        )
+        model = OpenAIResponsesModel(model="gpt-4o", openai_client=client)
+        agent = Agent(name="demo", model=model)
+        result = Runner.run_streamed(
+            agent,
+            "Hello",
+            run_config=RunConfig(tracing_disabled=True),
+        )
+        if expected_error is not None:
+            with pytest.raises(expected_error):
+                async for _event in result.stream_events():
+                    pass
+            assert result.final_output is None
+            assert result.context_wrapper.usage.total_tokens == 0
+        else:
+            observed_completed = False
+            async for event in result.stream_events():
+                if (
+                    event.type == "raw_response_event"
+                    and getattr(event.data, "type", None) == "response.completed"
+                ):
+                    observed_completed = True
+            assert observed_completed
+            assert result.final_output == "Hello"
+            assert result.context_wrapper.usage.total_tokens == 7
+            if mode == "normal_done":
+                assert drained_done
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+async def test_stream_response_reuses_http_connection_and_survives_tcp_truncation() -> None:
+    """Verify healthy streams drain to EOF for HTTP keep-alive reuse while truncated
+    streams after `response.completed` still preserve output and usage.
+    """
+    usage = ResponseUsage(
+        input_tokens=5,
+        input_tokens_details={"cached_tokens": 0, "cache_write_tokens": 0},  # type: ignore[arg-type]
+        output_tokens=2,
+        output_tokens_details={"reasoning_tokens": 0},  # type: ignore[arg-type]
+        total_tokens=7,
+    )
+    completed_response = get_response_obj(
+        [
+            {
+                "id": "msg_tcp",
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": "Hello", "annotations": []}],
+            }
+        ],
+        response_id="resp_tcp_complete",
+        usage=usage,
+    )
+    completed_event = ResponseCompletedEvent(
+        type="response.completed",
+        response=completed_response,
+        sequence_number=0,
+    )
+    sse_payload = (
+        f"event: response.completed\ndata: {json.dumps(completed_event.model_dump())}\n\n"
+    ).encode()
+    sse_chunk = f"{len(sse_payload):x}\r\n".encode() + sse_payload + b"\r\n"
+
+    tcp_connections = 0
+    truncate_next_connection = False
+
+    async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal tcp_connections
+        tcp_connections += 1
+        try:
+            while True:
+                try:
+                    header_bytes = await reader.readuntil(b"\r\n\r\n")
+                except asyncio.IncompleteReadError:
+                    return
+                header_text = header_bytes.decode("latin-1").lower()
+                content_length = 0
+                for line in header_text.splitlines():
+                    if line.startswith("content-length:"):
+                        content_length = int(line.split(":", 1)[1].strip())
+                if content_length:
+                    await reader.readexactly(content_length)
+
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Type: text/event-stream\r\n"
+                    b"Transfer-Encoding: chunked\r\n\r\n"
+                )
+                writer.write(sse_chunk)
+                if truncate_next_connection:
+                    await writer.drain()
+                    return
+                writer.write(b"0\r\n\r\n")
+                await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    server = await asyncio.start_server(handle_client, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    async with (
+        server,
+        httpx2.AsyncClient(trust_env=False) as http_client,
+    ):
+        client = AsyncOpenAI(
+            api_key="test-key",
+            max_retries=0,
+            base_url=f"http://127.0.0.1:{port}/v1",
+            http_client=http_client,
+        )
+        model = OpenAIResponsesModel(model="gpt-4o", openai_client=client)
+        agent = Agent(name="demo", model=model)
+
+        # Two sequential normal runs should reuse a single TCP connection.
+        for _ in range(2):
+            result = Runner.run_streamed(
+                agent,
+                "Hello",
+                run_config=RunConfig(tracing_disabled=True),
+            )
+            async for _event in result.stream_events():
+                pass
+            assert result.final_output == "Hello"
+            assert result.context_wrapper.usage.total_tokens == 7
+        assert tcp_connections == 1
+
+        # A truncated connection after `response.completed` should still succeed.
+        truncate_next_connection = True
+        truncated_result = Runner.run_streamed(
+            agent,
+            "Hello",
+            run_config=RunConfig(tracing_disabled=True),
+        )
+        async for _event in truncated_result.stream_events():
+            pass
+        assert truncated_result.final_output == "Hello"
+        assert truncated_result.context_wrapper.usage.total_tokens == 7

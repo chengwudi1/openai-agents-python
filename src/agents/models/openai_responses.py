@@ -756,7 +756,21 @@ class OpenAIResponsesModel(Model):
                 yielded_terminal_event = False
                 close_stream_in_background = False
                 try:
-                    async for chunk in stream:
+                    stream_iter = stream.__aiter__()
+                    while True:
+                        try:
+                            chunk = await stream_iter.__anext__()
+                        except StopAsyncIteration:
+                            break
+                        except Exception as exc:
+                            if yielded_terminal_event:
+                                log_model_action_debug(
+                                    logger,
+                                    "Ignoring stream error after terminal event",
+                                    exc,
+                                )
+                                break
+                            raise
                         chunk_type = getattr(chunk, "type", None)
                         if isinstance(chunk, ResponseCompletedEvent):
                             final_response = chunk.response
